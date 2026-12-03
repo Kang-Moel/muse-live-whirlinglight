@@ -1,0 +1,11 @@
+.env
+*.json
+!package.json
+sa.json
+muse-live-state.json
+__pycache__/
+media/
+*.key
+*.pem
+ 
+token-hasil*.txt 

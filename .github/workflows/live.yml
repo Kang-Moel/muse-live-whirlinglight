@@ -1,0 +1,406 @@
+# Muse Live Stream — GitHub Actions workflow v2
+# Pasang sebagai: .github/workflows/live.yml
+#
+# Secrets yang dibutuhkan (Settings > Secrets and variables > Actions):
+#   YT_CLIENT_ID, YT_CLIENT_SECRET, YT_REFRESH_TOKEN   (YouTube Data API, untuk ambil stream key)
+#   GDRIVE_SA_JSON                                     (service account Drive, isi JSON utuh)
+#   DRIVE_FOLDER_ID                                    (ID folder Muse/ di Drive)
+#   GH_PAT                                             (fine-grained, repo ini saja, Actions read/write) — untuk estafet
+#   YT_STREAM_KEY                                      (OPSIONAL, fallback bila ambil key via API gagal)
+# Repo variable:
+#   MUSE_LIVE_STOP = "false"  -> set "true" untuk memutus estafet secara permanen
+#
+# Perbaikan v2 atas v1: baca muse-config.yaml, rclone via env-config yang benar,
+# ffprobe gate, pilih file per-mode (aman spasi), stream key via API dari stream_id,
+# estafet overlap + hanya bila STOP tidak aktif, permissions minimal.
+
+name: live
+
+on:
+  # Jadwal otomatis harian: 01:00 UTC = 08:00 WIB (GitHub cron selalu UTC).
+  # Run jadwal: broadcast dibuat & di-complete OTOMATIS oleh workflow,
+  # durasi dikunci 180 menit (08:00-11:00 WIB), tanpa estafet.
+  # Matikan jadwal: hapus/komentari blok schedule ini, atau set variable
+  # MUSE_LIVE_STOP=true / taruh file state/STOP di Drive.
+  schedule:
+    - cron: "0 1 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Mode konten (kosongkan = ambil dari muse-config.yaml)"
+        required: false
+        default: ""
+        type: choice
+        options: ["", "video_loop", "audio_plus_image", "playlist", "video_plus_audio"]
+      handoff_minutes:
+        description: "Menit sampai estafet (kosongkan = dari config, maks 350)"
+        required: false
+        default: ""
+      relay:
+        description: "Izinkan estafet ke job berikutnya"
+        required: false
+        default: true
+        type: boolean
+      broadcast_id:
+        description: "Broadcast ID (opsional, untuk log/korelasi)"
+        required: false
+        default: ""
+
+concurrency:
+  group: muse-live
+  cancel-in-progress: false
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  stream:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Pasang ffmpeg, rclone, yq, python
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y ffmpeg jq python3-pip
+          # rclone dipin versi (jangan curl|bash tanpa pin)
+          RCLONE_VER="1.68.2"
+          curl -fsSL -o /tmp/rclone.zip "https://downloads.rclone.org/v${RCLONE_VER}/rclone-v${RCLONE_VER}-linux-amd64.zip"
+          unzip -q /tmp/rclone.zip -d /tmp
+          sudo install -m 0755 "/tmp/rclone-v${RCLONE_VER}-linux-amd64/rclone" /usr/local/bin/rclone
+          # yq untuk membaca muse-config.yaml
+          sudo wget -qO /usr/local/bin/yq "https://github.com/mikefarah/yq/releases/download/v4.44.3/yq_linux_amd64"
+          sudo chmod +x /usr/local/bin/yq
+          rclone version | head -n1; ffmpeg -version | head -n1; yq --version
+
+      - name: Tarik bahan dari Drive (read-only)
+        env:
+          GDRIVE_SA_JSON: ${{ secrets.GDRIVE_SA_JSON }}
+          DRIVE_FOLDER_ID: ${{ secrets.DRIVE_FOLDER_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s' "$GDRIVE_SA_JSON" > /tmp/sa.json
+          export RCLONE_CONFIG_GDRIVE_TYPE=drive
+          export RCLONE_CONFIG_GDRIVE_SCOPE=drive.readonly
+          export RCLONE_CONFIG_GDRIVE_SERVICE_ACCOUNT_FILE=/tmp/sa.json
+          export RCLONE_CONFIG_GDRIVE_ROOT_FOLDER_ID="$DRIVE_FOLDER_ID"
+          mkdir -p media state_dl
+          # config + state + bahan; JANGAN tarik seluruh Drive
+          rclone copy gdrive: ./media \
+            --include "ready/**" --include "playlists/**" \
+            --include "thumbnails/**" --include "muse-config.yaml" \
+            --max-size 20G --transfers 4 --checkers 8 --retries 3
+          rclone copy gdrive: ./state_dl --include "state/**" --retries 3 || true
+          rm -f /tmp/sa.json
+          echo "--- isi media ---"; find media -type f | head -n 100
+
+      - name: Baca config & tentukan parameter stream
+        id: cfg
+        env:
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_HANDOFF: ${{ inputs.handoff_minutes }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          CFG="media/muse-config.yaml"
+          [ -f "$CFG" ] || { echo "::error::muse-config.yaml tidak ditemukan di folder Drive Muse/"; exit 1; }
+          get() { yq -r "$1 // \"\"" "$CFG"; }
+          MODE="${INPUT_MODE:-$(get '.mode')}";            MODE="${MODE:-video_loop}"
+          RES="$(get '.resolution')";                      RES="${RES:-1920x1080}"
+          FPS="$(get '.fps')";                             FPS="${FPS:-30}"
+          VBR="$(get '.video_bitrate')";                   VBR="${VBR:-4500k}"
+          ABR="$(get '.audio_bitrate')";                   ABR="${ABR:-128k}"
+          LOUDNORM="$(get '.loudnorm')";                   LOUDNORM="${LOUDNORM:-false}"
+          if [ -n "$INPUT_HANDOFF" ]; then
+            HANDOFF="$INPUT_HANDOFF"
+          elif [ "$EVENT_NAME" = "schedule" ]; then
+            HANDOFF=180   # jadwal harian dikunci 3 jam (08:00-11:00 WIB)
+          else
+            HANDOFF="$(get '.handoff_minutes')"; HANDOFF="${HANDOFF:-350}"
+          fi
+          # validasi keras: nilai di luar rentang = gagal sekarang, bukan saat live
+          case "$MODE" in video_loop|audio_plus_image|playlist|video_plus_audio) ;; *) echo "::error::mode tidak valid: $MODE"; exit 1;; esac
+          if [ "$HANDOFF" -lt 60 ] || [ "$HANDOFF" -gt 350 ]; then echo "::error::handoff_minutes harus 60..350"; exit 1; fi
+          ROTATE="$(get '.audio_rotate_daily')";           ROTATE="${ROTATE:-false}"
+          ROT_OFFSET="$(get '.audio_rotate_offset')"
+          case "$ROT_OFFSET" in ''|*[!0-9]*) ROT_OFFSET=0;; esac
+          W="${RES%x*}"; H="${RES#*x}"
+          {
+            echo "mode=$MODE"; echo "width=$W"; echo "height=$H"; echo "fps=$FPS"
+            echo "vbr=$VBR"; echo "abr=$ABR"; echo "loudnorm=$LOUDNORM"; echo "handoff=$HANDOFF"
+            echo "rotate=$ROTATE"; echo "rot_offset=$ROT_OFFSET"
+          } >> "$GITHUB_OUTPUT"
+          echo "Mode=$MODE Resolusi=${W}x${H}@${FPS} VBR=$VBR ABR=$ABR loudnorm=$LOUDNORM handoff=${HANDOFF}m"
+
+      - name: Cek STOP flag
+        id: stopcheck
+        run: |
+          if [ -f "state_dl/state/STOP" ] || [ "${{ vars.MUSE_LIVE_STOP }}" = "true" ]; then
+            echo "stopped=true" >> "$GITHUB_OUTPUT"; echo "::warning::STOP aktif — stream & estafet dibatalkan."
+          else
+            echo "stopped=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Validasi media dengan ffprobe (gate)
+        if: steps.stopcheck.outputs.stopped != 'true'
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          fail=0
+          probe() {
+            ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,width,height,r_frame_rate \
+              -of csv=p=0 "$1" || true
+            ffprobe -v error -select_streams a:0 -show_entries stream=codec_name,sample_rate \
+              -of csv=p=0 "$1" || true
+            ffprobe -v error -show_entries format=duration -of csv=p=0 "$1" || true
+          }
+          case "${{ steps.cfg.outputs.mode }}" in
+            video_loop)
+              files=(media/ready/*.mp4 media/ready/*.mov media/ready/*.mkv media/ready/*.webm)
+              [ "${#files[@]}" -ge 1 ] || { echo "::error::ready/ kosong untuk mode video_loop"; exit 1; }
+              printf '%s\n' "${files[0]}" > /tmp/main_file.txt
+              echo "File utama: ${files[0]}"; probe "${files[0]}"
+              ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of csv=p=0 "${files[0]}" | grep -q . \
+                || { echo "::error::video utama tanpa audio — YouTube akan menandai stream bermasalah"; exit 1; }
+              ;;
+            audio_plus_image)
+              auds=(media/ready/*.mp3 media/ready/*.wav media/ready/*.flac media/ready/*.m4a media/ready/*.ogg)
+              imgs=(media/ready/*.jpg media/ready/*.png media/ready/*.jpeg)
+              [ "${#auds[@]}" -ge 1 ] || { echo "::error::tidak ada audio di ready/"; exit 1; }
+              [ "${#imgs[@]}" -ge 1 ] || { echo "::error::tidak ada gambar latar di ready/"; exit 1; }
+              printf '%s\n' "${auds[0]}" > /tmp/main_file.txt
+              printf '%s\n' "${imgs[0]}" > /tmp/image_file.txt
+              echo "Audio: ${auds[0]} | Gambar: ${imgs[0]}"; probe "${auds[0]}"
+              ;;
+            video_plus_audio)
+              # Visual: 1 file video (boleh bisu — audionya diabaikan/di-mute).
+              # Audio: 1 file mix panjang ATAU banyak file lagu (digabung runner).
+              vids=(media/ready/*.mp4 media/ready/*.mov media/ready/*.mkv media/ready/*.webm)
+              auds=(media/ready/*.mp3 media/ready/*.wav media/ready/*.flac media/ready/*.m4a media/ready/*.ogg)
+              [ "${#vids[@]}" -ge 1 ] || { echo "::error::tidak ada file visual (video) di ready/"; exit 1; }
+              [ "${#auds[@]}" -ge 1 ] || { echo "::error::tidak ada file audio di ready/"; exit 1; }
+              printf '%s\n' "${vids[0]}" > /tmp/main_file.txt
+              printf '%s\n' "${auds[@]}" > /tmp/audio_files.txt
+              echo "Visual: ${vids[0]} | Audio (${#auds[@]} file): ${auds[*]}"
+              probe "${vids[0]}"
+              ;;
+            playlist)
+              PL="$(ls media/playlists/*.txt 2>/dev/null | head -n1 || true)"
+              [ -n "$PL" ] || { echo "::error::tidak ada playlist .txt di playlists/"; exit 1; }
+              cp "$PL" /tmp/playlist.txt
+              echo "Playlist: $PL"; cat /tmp/playlist.txt
+              # semua entri harus ada + codec seragam bila mau -c copy; di v2 playlist selalu re-encode (aman campuran)
+              while IFS= read -r line; do
+                f="$(printf '%s' "$line" | sed -E "s/^file '([^']*)'.*/\1/")"
+                [ -f "$f" ] || { echo "::error::file playlist tidak ditemukan: $f"; fail=1; }
+              done < /tmp/playlist.txt
+              [ "$fail" -eq 0 ] || exit 1
+              ;;
+          esac
+
+      - name: Buat & ikat broadcast otomatis (khusus run jadwal)
+        if: github.event_name == 'schedule' && steps.stopcheck.outputs.stopped != 'true'
+        env:
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+        run: |
+          set -euo pipefail
+          pip install --quiet -r requirements.txt
+          # Pakai ulang stream persisten dari state Drive bila sudah ada;
+          # stream TIDAK dibuat ulang tiap hari (hemat kuota, key stabil).
+          if [ -f state_dl/state/muse-live-state.json ] && jq -e '.stream_id' state_dl/state/muse-live-state.json >/dev/null 2>&1; then
+            cp state_dl/state/muse-live-state.json muse-live-state.json
+            echo "Stream persisten dipakai ulang dari state."
+          else
+            python3 scripts/youtube_live.py create-stream --title "Muse Persistent Stream"
+          fi
+          # create bersifat idempoten: broadcast aktif kemarin yang belum
+          # complete akan dipakai lagi, bukan dibuat dobel.
+          python3 scripts/youtube_live.py create --config media/muse-config.yaml --start-now
+          python3 scripts/youtube_live.py bind
+          # Segarkan salinan state lokal agar langkah stream key membaca
+          # stream_id yang benar di run ini juga.
+          mkdir -p state_dl/state
+          cp muse-live-state.json state_dl/state/muse-live-state.json
+
+      - name: Pasang thumbnail bawaan (khusus run jadwal)
+        if: github.event_name == 'schedule' && steps.stopcheck.outputs.stopped != 'true'
+        env:
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+        run: |
+          set -uo pipefail
+          THUMB="$(yq -r '.default_thumbnail // ""' media/muse-config.yaml)"
+          if [ -n "$THUMB" ] && [ -f "media/$THUMB" ]; then
+            python3 scripts/youtube_live.py thumbnail --file "media/$THUMB" \
+              || echo "::warning::pasang thumbnail gagal — live tetap jalan tanpa thumbnail bawaan"
+          else
+            echo "Tidak ada thumbnail bawaan ($THUMB) — dilewati."
+          fi
+
+      - name: Pasang kategori & tags dari config (khusus run jadwal)
+        if: github.event_name == 'schedule' && steps.stopcheck.outputs.stopped != 'true'
+        env:
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+        run: |
+          python3 scripts/youtube_live.py categorize --config media/muse-config.yaml \
+            || echo "::warning::pasang kategori/tags gagal \u2014 live tetap jalan"
+
+      - name: Ambil stream key via YouTube API (dari state stream_id)
+        if: steps.stopcheck.outputs.stopped != 'true'
+        id: streamkey
+        env:
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+          YT_STREAM_KEY_FALLBACK: ${{ secrets.YT_STREAM_KEY }}
+        run: |
+          set -euo pipefail
+          pip install --quiet google-api-python-client google-auth
+          KEY=""
+          STREAM_ID="$(jq -r '.stream_id // empty' state_dl/state/muse-live-state.json 2>/dev/null || true)"
+          if [ -n "$STREAM_ID" ] && [ -n "$YT_REFRESH_TOKEN" ]; then
+            KEY="$(python3 scripts/youtube_live.py print-ingestion-key --stream "$STREAM_ID" 2>/dev/null || true)"
+          fi
+          if [ -z "$KEY" ]; then
+            echo "::warning::ambil key via API gagal/kosong — pakai fallback secret YT_STREAM_KEY"
+            KEY="$YT_STREAM_KEY_FALLBACK"
+          fi
+          [ -n "$KEY" ] || { echo "::error::stream key kosong dari API maupun fallback"; exit 1; }
+          echo "::add-mask::$KEY"
+          echo "key=$KEY" >> "$GITHUB_OUTPUT"
+
+      - name: Jadwalkan estafet (overlap, 5 menit sebelum berhenti)
+        if: steps.stopcheck.outputs.stopped != 'true' && inputs.relay == true
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          HANDOFF: ${{ steps.cfg.outputs.handoff }}
+        run: |
+          set -euo pipefail
+          # proses latar: tidur sampai (handoff - 5) menit, cek STOP lagi lewat variable repo, lalu picu job baru
+          (
+            sleep $(( (HANDOFF - 5) * 60 ))
+            STOPVAR="$(gh variable get MUSE_LIVE_STOP --repo "$GITHUB_REPOSITORY" 2>/dev/null || echo false)"
+            if [ "$STOPVAR" != "true" ]; then
+              gh workflow run live.yml --repo "$GITHUB_REPOSITORY" \
+                -f mode="${{ inputs.mode }}" -f relay=true \
+                -f broadcast_id="${{ inputs.broadcast_id }}"
+              echo "Estafet dipicu pada $(date -u +%FT%TZ)"
+            else
+              echo "Estafet dibatalkan: MUSE_LIVE_STOP=true"
+            fi
+          ) &
+          echo "Estafet dijadwalkan dalam $((HANDOFF - 5)) menit (bila tidak di-STOP)."
+
+      - name: Stream dengan ffmpeg
+        if: steps.stopcheck.outputs.stopped != 'true'
+        env:
+          KEY: ${{ steps.streamkey.outputs.key }}
+          MODE: ${{ steps.cfg.outputs.mode }}
+          W: ${{ steps.cfg.outputs.width }}
+          H: ${{ steps.cfg.outputs.height }}
+          FPS: ${{ steps.cfg.outputs.fps }}
+          VBR: ${{ steps.cfg.outputs.vbr }}
+          ABR: ${{ steps.cfg.outputs.abr }}
+          LOUDNORM: ${{ steps.cfg.outputs.loudnorm }}
+          HANDOFF: ${{ steps.cfg.outputs.handoff }}
+          ROTATE: ${{ steps.cfg.outputs.rotate }}
+          ROT_OFFSET: ${{ steps.cfg.outputs.rot_offset }}
+        run: |
+          set -uo pipefail
+          RTMP="rtmp://a.rtmp.youtube.com/live2/${KEY}"
+          AFILTER=(); [ "$LOUDNORM" = "true" ] && AFILTER=(-af loudnorm=I=-16:TP=-1.5:LRA=11)
+          SECONDS_LIMIT=$(( HANDOFF * 60 ))
+          case "$MODE" in
+            video_loop)
+              MAIN="$(cat /tmp/main_file.txt)"
+              # -c copy hanya bila sudah H.264/AAC 1080p-ish; selain itu re-encode
+              VCODEC="$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of csv=p=0 "$MAIN")"
+              ACODEC="$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of csv=p=0 "$MAIN")"
+              if [ "$VCODEC" = "h264" ] && [ "$ACODEC" = "aac" ]; then
+                timeout "$SECONDS_LIMIT" ffmpeg -hide_banner -loglevel warning -re -stream_loop -1 -i "$MAIN" \
+                  -c copy -f flv "$RTMP" || true
+              else
+                timeout "$SECONDS_LIMIT" ffmpeg -hide_banner -loglevel warning -re -stream_loop -1 -i "$MAIN" \
+                  -vf "scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2,fps=${FPS}" \
+                  -c:v libx264 -preset veryfast -b:v "$VBR" -maxrate "$VBR" -bufsize 9000k -g $((FPS*2)) -pix_fmt yuv420p \
+                  -c:a aac -b:a "$ABR" -ar 44100 "${AFILTER[@]}" -f flv "$RTMP" || true
+              fi
+              ;;
+            audio_plus_image)
+              MAIN="$(cat /tmp/main_file.txt)"; IMG="$(cat /tmp/image_file.txt)"
+              timeout "$SECONDS_LIMIT" ffmpeg -hide_banner -loglevel warning -re \
+                -loop 1 -framerate "$FPS" -i "$IMG" -stream_loop -1 -i "$MAIN" \
+                -vf "scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2,format=yuv420p" \
+                -c:v libx264 -preset veryfast -tune stillimage -b:v "$VBR" -g $((FPS*2)) \
+                -c:a aac -b:a "$ABR" -ar 44100 "${AFILTER[@]}" -shortest -f flv "$RTMP" || true
+              ;;
+            video_plus_audio)
+              VISUAL="$(cat /tmp/main_file.txt)"
+              # Siapkan satu file audio utuh: file tunggal dipakai langsung;
+              # banyak file DIGABUNG DULU jadi satu (stream_loop pada concat
+              # terbukti tidak mengulang — pelajaran KM LiveStudio), baru di-loop.
+              mapfile -t AUDLIST < /tmp/audio_files.txt
+              if [ "$ROTATE" = "true" ] && [ "${#AUDLIST[@]}" -gt 1 ]; then
+                # Rotasi harian: satu file audio per hari, bergilir menurut
+                # tanggal WIB (epoch + 7 jam). File terurut nama (audio-01, 02, ...).
+                IDX=$(( ( ($(date +%s) + 25200) / 86400 + ROT_OFFSET ) % ${#AUDLIST[@]} ))
+                AUDIO="${AUDLIST[$IDX]}"
+                echo "Rotasi harian: hari ini memakai audio index $IDX -> $AUDIO"
+              elif [ "${#AUDLIST[@]}" -eq 1 ]; then
+                AUDIO="${AUDLIST[0]}"
+              else
+                : > /tmp/audio_concat.txt
+                for f in "${AUDLIST[@]}"; do printf "file '%s'\n" "$(realpath "$f")" >> /tmp/audio_concat.txt; done
+                ffmpeg -hide_banner -loglevel warning -f concat -safe 0 -i /tmp/audio_concat.txt \
+                  -c:a aac -b:a "$ABR" -ar 44100 /tmp/audio_merged.m4a \
+                  || { echo "::error::gagal menggabungkan file audio"; exit 1; }
+                AUDIO="/tmp/audio_merged.m4a"
+              fi
+              echo "Streaming visual '$VISUAL' + audio '$AUDIO'"
+              # Visual di-loop, audio di-loop, audio visual asli diabaikan (-map).
+              timeout "$SECONDS_LIMIT" ffmpeg -hide_banner -loglevel warning \
+                -re -stream_loop -1 -i "$VISUAL" -re -stream_loop -1 -i "$AUDIO" \
+                -map 0:v:0 -map 1:a:0 \
+                -vf "scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2,fps=${FPS}" \
+                -c:v libx264 -preset veryfast -b:v "$VBR" -maxrate "$VBR" -bufsize 9000k -g $((FPS*2)) -pix_fmt yuv420p \
+                -c:a aac -b:a "$ABR" -ar 44100 "${AFILTER[@]}" -f flv "$RTMP" || true
+              ;;
+            playlist)
+              # selalu re-encode: aman untuk file campuran codec/resolusi/sample-rate
+              timeout "$SECONDS_LIMIT" ffmpeg -hide_banner -loglevel warning -re \
+                -stream_loop -1 -f concat -safe 0 -i /tmp/playlist.txt \
+                -vf "scale=${W}:${H}:force_original_aspect_ratio=decrease,pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2,fps=${FPS}" \
+                -c:v libx264 -preset veryfast -b:v "$VBR" -maxrate "$VBR" -bufsize 9000k -g $((FPS*2)) -pix_fmt yuv420p \
+                -c:a aac -b:a "$ABR" -ar 44100 "${AFILTER[@]}" -f flv "$RTMP" || true
+              ;;
+          esac
+          echo "ffmpeg selesai (handoff tercapai atau stream berakhir) pada $(date -u +%FT%TZ)"
+
+      - name: Selesaikan broadcast otomatis (khusus run jadwal)
+        if: github.event_name == 'schedule' && steps.stopcheck.outputs.stopped != 'true'
+        env:
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+        run: |
+          pip install --quiet -r requirements.txt
+          python3 scripts/youtube_live.py complete \
+            || echo "::warning::complete otomatis gagal — selesaikan manual: python scripts\\youtube_live.py complete"
+
+      - name: Ringkasan
+        if: always()
+        run: |
+          echo "### Muse Live — ringkasan run" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Mode: ${{ steps.cfg.outputs.mode }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Broadcast: ${{ inputs.broadcast_id }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- STOP aktif: ${{ steps.stopcheck.outputs.stopped }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Selesai (UTC): $(date -u +%FT%TZ)" >> "$GITHUB_STEP_SUMMARY"
