@@ -195,6 +195,10 @@ jobs:
               # Audio: 1 file mix panjang ATAU banyak file lagu (digabung runner).
               vids=(media/ready/*.mp4 media/ready/*.mov media/ready/*.mkv media/ready/*.webm)
               auds=(media/ready/*.mp3 media/ready/*.wav media/ready/*.flac media/ready/*.m4a media/ready/*.ogg)
+              # Urutkan GABUNGAN audio berdasarkan nama file (glob per-ekstensi
+              # menaruh semua .mp3 di depan .m4a — tanpa sort ini urutan
+              # rotasi rusak: satu file .mp3 menyalip semua .m4a).
+              mapfile -t auds < <(printf '%s\n' "${auds[@]}" | LC_ALL=C sort)
               [ "${#vids[@]}" -ge 1 ] || { echo "::error::tidak ada file visual (video) di ready/"; exit 1; }
               [ "${#auds[@]}" -ge 1 ] || { echo "::error::tidak ada file audio di ready/"; exit 1; }
               printf '%s\n' "${vids[0]}" > /tmp/main_file.txt
