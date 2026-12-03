@@ -17,13 +17,17 @@
 name: live
 
 on:
-  # Jadwal otomatis harian: 01:00 UTC = 08:00 WIB (GitHub cron selalu UTC).
-  # Run jadwal: broadcast dibuat & di-complete OTOMATIS oleh workflow,
-  # durasi dikunci 180 menit (08:00-11:00 WIB), tanpa estafet.
-  # Matikan jadwal: hapus/komentari blok schedule ini, atau set variable
-  # MUSE_LIVE_STOP=true / taruh file state/STOP di Drive.
-  schedule:
-    - cron: "0 1 * * *"
+  # VERSI WORKER (Whirling Light): TIDAK ada cron GitHub di file ini.
+  # Pemicunya Cloudflare Worker "muse-live-trigger" yang memanggil
+  # workflow_dispatch pada 07:15 WIB setiap hari dengan input
+  # start_at=08:00 WIB dan scheduled_run=true. Workflow bersiap
+  # (download, buat broadcast, thumbnail, kategori), lalu MENUNGGU di
+  # langkah "Tunggu jam tayang" sampai start_at persis sebelum ffmpeg
+  # mulai. Run seperti ini diperlakukan sama persis dengan run jadwal
+  # (broadcast otomatis, durasi dikunci 180 menit = 08:00-11:00 WIB,
+  # tanpa estafet).
+  # Matikan: hapus Cron Trigger-nya di dashboard Cloudflare, atau set
+  # variable MUSE_LIVE_STOP=true / taruh file state/STOP di Drive.
   workflow_dispatch:
     inputs:
       mode:
@@ -45,6 +49,15 @@ on:
         description: "Broadcast ID (opsional, untuk log/korelasi)"
         required: false
         default: ""
+      start_at:
+        description: "Jam tayang target ISO 8601 (diisi Worker Cron; kosong = langsung mulai)"
+        required: false
+        default: ""
+      scheduled_run:
+        description: "Perlakukan sebagai run jadwal / broadcast otomatis (diisi Worker Cron)"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: muse-live
@@ -103,6 +116,7 @@ jobs:
         env:
           INPUT_MODE: ${{ inputs.mode }}
           INPUT_HANDOFF: ${{ inputs.handoff_minutes }}
+          INPUT_SCHEDULED: ${{ inputs.scheduled_run }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
@@ -117,7 +131,7 @@ jobs:
           LOUDNORM="$(get '.loudnorm')";                   LOUDNORM="${LOUDNORM:-false}"
           if [ -n "$INPUT_HANDOFF" ]; then
             HANDOFF="$INPUT_HANDOFF"
-          elif [ "$EVENT_NAME" = "schedule" ]; then
+          elif [ "$EVENT_NAME" = "schedule" ] || [ "$INPUT_SCHEDULED" = "true" ]; then
             HANDOFF=180   # jadwal harian dikunci 3 jam (08:00-11:00 WIB)
           else
             HANDOFF="$(get '.handoff_minutes')"; HANDOFF="${HANDOFF:-350}"
@@ -203,7 +217,7 @@ jobs:
           esac
 
       - name: Buat & ikat broadcast otomatis (khusus run jadwal)
-        if: github.event_name == 'schedule' && steps.stopcheck.outputs.stopped != 'true'
+        if: (github.event_name == 'schedule' || inputs.scheduled_run == true) && steps.stopcheck.outputs.stopped != 'true'
         env:
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
@@ -229,7 +243,7 @@ jobs:
           cp muse-live-state.json state_dl/state/muse-live-state.json
 
       - name: Pasang thumbnail bawaan (khusus run jadwal)
-        if: github.event_name == 'schedule' && steps.stopcheck.outputs.stopped != 'true'
+        if: (github.event_name == 'schedule' || inputs.scheduled_run == true) && steps.stopcheck.outputs.stopped != 'true'
         env:
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
@@ -245,7 +259,7 @@ jobs:
           fi
 
       - name: Pasang kategori & tags dari config (khusus run jadwal)
-        if: github.event_name == 'schedule' && steps.stopcheck.outputs.stopped != 'true'
+        if: (github.event_name == 'schedule' || inputs.scheduled_run == true) && steps.stopcheck.outputs.stopped != 'true'
         env:
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
@@ -299,6 +313,30 @@ jobs:
             fi
           ) &
           echo "Estafet dijadwalkan dalam $((HANDOFF - 5)) menit (bila tidak di-STOP)."
+
+      - name: Tunggu jam tayang (input start_at dari Worker)
+        if: inputs.start_at != '' && steps.stopcheck.outputs.stopped != 'true'
+        run: |
+          set -euo pipefail
+          TARGET="$(date -d "${{ inputs.start_at }}" +%s)" || { echo "::error::start_at tidak terbaca: ${{ inputs.start_at }}"; exit 1; }
+          NOW="$(date +%s)"
+          WAIT=$(( TARGET - NOW ))
+          if [ "$WAIT" -gt 3600 ]; then
+            echo "::error::start_at masih $WAIT detik lagi (> 3600) - run dibatalkan demi keamanan."
+            exit 1
+          fi
+          if [ "$WAIT" -gt 0 ]; then
+            echo "Persiapan selesai lebih awal - menunggu $WAIT detik sampai jam tayang ${{ inputs.start_at }} ..."
+            while [ "$WAIT" -gt 0 ]; do
+              if [ "$WAIT" -gt 60 ]; then SLEEP=60; else SLEEP=$WAIT; fi
+              sleep "$SLEEP"
+              NOW="$(date +%s)"; WAIT=$(( TARGET - NOW ))
+              echo "  sisa tunggu: $WAIT detik"
+            done
+          else
+            echo "::warning::start_at sudah lewat $(( -WAIT )) detik - langsung mulai."
+          fi
+          echo "Jam tayang tercapai: $(date -u +%FT%TZ)"
 
       - name: Stream dengan ffmpeg
         if: steps.stopcheck.outputs.stopped != 'true'
@@ -386,7 +424,7 @@ jobs:
           echo "ffmpeg selesai (handoff tercapai atau stream berakhir) pada $(date -u +%FT%TZ)"
 
       - name: Selesaikan broadcast otomatis (khusus run jadwal)
-        if: github.event_name == 'schedule' && steps.stopcheck.outputs.stopped != 'true'
+        if: (github.event_name == 'schedule' || inputs.scheduled_run == true) && steps.stopcheck.outputs.stopped != 'true'
         env:
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
