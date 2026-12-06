@@ -219,6 +219,32 @@ jobs:
               [ "$fail" -eq 0 ] || exit 1
               ;;
           esac
+          # --- Rotasi thumbnail: umumkan audio terpilih + index rotasi ---
+          # Langkah thumbnail memakai dua nilai ini agar genre thumbnail
+          # identik dengan audio yang benar-benar diputar di run ini.
+          PICKED=""; ROTIDX=0
+          case "${{ steps.cfg.outputs.mode }}" in
+            audio_plus_image)
+              PICKED="$(basename "${auds[0]}")"
+              ;;
+            video_plus_audio)
+              if [ "${{ steps.cfg.outputs.rotate }}" = "true" ] && [ "${#auds[@]}" -gt 1 ]; then
+                # Index SAMA dengan yang dipakai langkah ffmpeg (hari WIB).
+                ROTIDX=$(( ( ($(date +%s) + 25200) / 86400 + ${{ steps.cfg.outputs.rot_offset }} ) % ${#auds[@]} ))
+                PICKED="$(basename "${auds[$ROTIDX]}")"
+              elif [ "${#auds[@]}" -eq 1 ]; then
+                PICKED="$(basename "${auds[0]}")"
+              else
+                # Banyak audio digabung (tanpa rotasi): tidak ada satu audio
+                # terpilih -> genre kosong -> thumbnail jatuh ke fallback umum.
+                # ROTIDX tetap dihitung harian agar varian thumbnail umum berotasi.
+                ROTIDX=$(( ( ($(date +%s) + 25200) / 86400 + ${{ steps.cfg.outputs.rot_offset }} ) % ${#auds[@]} ))
+              fi
+              ;;
+          esac
+          echo "MUSE_PICKED_AUDIO=$PICKED" >> "$GITHUB_ENV"
+          echo "MUSE_ROTATE_IDX=$ROTIDX" >> "$GITHUB_ENV"
+          echo "Thumbnail: audio terpilih='$PICKED' index rotasi=$ROTIDX"
 
       - name: Buat & ikat broadcast otomatis (khusus run jadwal)
         if: (github.event_name == 'schedule' || inputs.scheduled_run == true) && steps.stopcheck.outputs.stopped != 'true'
@@ -246,7 +272,7 @@ jobs:
           mkdir -p state_dl/state
           cp muse-live-state.json state_dl/state/muse-live-state.json
 
-      - name: Pasang thumbnail bawaan (khusus run jadwal)
+      - name: Pasang thumbnail sesuai genre audio
         if: (github.event_name == 'schedule' || inputs.scheduled_run == true) && steps.stopcheck.outputs.stopped != 'true'
         env:
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
@@ -254,12 +280,56 @@ jobs:
           YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
         run: |
           set -uo pipefail
-          THUMB="$(yq -r '.default_thumbnail // ""' media/muse-config.yaml)"
-          if [ -n "$THUMB" ] && [ -f "media/$THUMB" ]; then
-            python3 scripts/youtube_live.py thumbnail --file "media/$THUMB" \
+          shopt -s nullglob
+          # Genre dari audio TERPILIH run ini (ditulis langkah gate ke
+          # $GITHUB_ENV). Urutan cek WAJIB female > duet > male > mix:
+          # "Female" mengandung "male", jadi female dicek paling dulu.
+          PICKED="${MUSE_PICKED_AUDIO:-}"
+          ROTIDX="${MUSE_ROTATE_IDX:-0}"
+          LOW="$(printf '%s' "$PICKED" | tr '[:upper:]' '[:lower:]')"
+          GENRE=""
+          case "$LOW" in
+            *female*) GENRE="female" ;;
+            *duet*)   GENRE="duet" ;;
+            *male*)   GENRE="male" ;;
+            *mix*)    GENRE="mix" ;;
+          esac
+          THUMB_FILE=""
+          if [ -n "$GENRE" ]; then
+            # (a) varian bernomor dalam genre, berotasi mengikuti index
+            GENRE_FILES=(media/thumbnails/live-"$GENRE"-*.jpg)
+            if [ "${#GENRE_FILES[@]}" -gt 0 ]; then
+              mapfile -t GENRE_FILES < <(printf '%s\n' "${GENRE_FILES[@]}" | LC_ALL=C sort)
+              THUMB_FILE="${GENRE_FILES[$(( ROTIDX % ${#GENRE_FILES[@]} ))]}"
+              echo "Thumbnail genre '$GENRE': ${#GENRE_FILES[@]} varian, index $ROTIDX -> $THUMB_FILE"
+            elif [ -f "media/thumbnails/live-$GENRE.jpg" ]; then
+              # (b) satu file tetap per genre
+              THUMB_FILE="media/thumbnails/live-$GENRE.jpg"
+              echo "Thumbnail genre '$GENRE': live-$GENRE.jpg"
+            fi
+          fi
+          if [ -z "$THUMB_FILE" ]; then
+            # (c) thumbnail umum bernomor, berotasi mengikuti index
+            GENERIC_FILES=(media/thumbnails/live-[0-9]*.jpg)
+            if [ "${#GENERIC_FILES[@]}" -gt 0 ]; then
+              mapfile -t GENERIC_FILES < <(printf '%s\n' "${GENERIC_FILES[@]}" | LC_ALL=C sort)
+              THUMB_FILE="${GENERIC_FILES[$(( ROTIDX % ${#GENERIC_FILES[@]} ))]}"
+              echo "Thumbnail umum: ${#GENERIC_FILES[@]} file bernomor, index $ROTIDX -> $THUMB_FILE"
+            fi
+          fi
+          if [ -z "$THUMB_FILE" ]; then
+            # (d) thumbnail bawaan dari config (perilaku lama)
+            THUMB="$(yq -r '.default_thumbnail // ""' media/muse-config.yaml)"
+            if [ -n "$THUMB" ] && [ -f "media/$THUMB" ]; then
+              THUMB_FILE="media/$THUMB"
+              echo "Thumbnail bawaan config: $THUMB_FILE"
+            fi
+          fi
+          if [ -n "$THUMB_FILE" ]; then
+            python3 scripts/youtube_live.py thumbnail --file "$THUMB_FILE" \
               || echo "::warning::pasang thumbnail gagal — live tetap jalan tanpa thumbnail bawaan"
           else
-            echo "Tidak ada thumbnail bawaan ($THUMB) — dilewati."
+            echo "Tidak ada file thumbnail (genre '$GENRE', umum, maupun bawaan) — dilewati."
           fi
 
       - name: Pasang kategori & tags dari config (khusus run jadwal)
